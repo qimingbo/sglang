@@ -34,7 +34,9 @@ from sglang.kernels.ops.diffusion import (
     can_use_aten_head_rmsnorm_rope,
     can_use_fused_inplace_qknorm_rope,
     can_use_indexed_gate_rmsnorm_scale_shift,
+    can_use_indexed_gate_rmsnorm_scale_shift_fp8,
     can_use_rmsnorm_indexed_scale_shift,
+    can_use_rmsnorm_indexed_scale_shift_fp8,
     fused_inplace_qknorm_rope,
     fused_qknorm_rope_out_of_place,
     indexed_gate_bf16,
@@ -42,10 +44,12 @@ from sglang.kernels.ops.diffusion import (
     indexed_gate_fp32,
     indexed_gate_fp32_,
     indexed_gate_rmsnorm_scale_shift_,
+    indexed_gate_rmsnorm_scale_shift_fp8_,
     indexed_scale_shift_bf16_,
     indexed_scale_shift_fp32_,
     indexed_scale_shift_mxfp8_,
     rmsnorm_indexed_scale_shift,
+    rmsnorm_indexed_scale_shift_fp8,
     tensors_equal,
 )
 from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
@@ -464,6 +468,15 @@ def _accepts_mxfp8_input(linear: nn.Module) -> bool:
         and linear.quant_method is not None
         and isinstance(linear.quant_method, LinearMethodBase)
         and linear.quant_method.accepts_mxfp8_input(linear)
+    )
+
+
+def _accepts_per_token_fp8_input(linear: nn.Module) -> bool:
+    return (
+        isinstance(linear, LinearBase)
+        and linear.quant_method is not None
+        and isinstance(linear.quant_method, LinearMethodBase)
+        and linear.quant_method.accepts_per_token_fp8_input(linear)
     )
 
 
@@ -1589,7 +1602,7 @@ class MiniMaxH3Attention(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         *,
         rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
         cu_seqlens: torch.Tensor,
@@ -1600,7 +1613,8 @@ class MiniMaxH3Attention(nn.Module):
         ring_active: bool = False,
         x_prequant: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """x: [T, hidden] packed thd rows -> [T, hidden].
+        """x: [T, hidden] packed thd rows (or None when ``x_prequant`` is given
+        and no BF16 consumer is attached) -> [T, hidden].
 
         ``x_prequant``: ``x`` already quantized for ``qkv_proj`` as ``(fp8, scales)``.
 
@@ -1613,7 +1627,7 @@ class MiniMaxH3Attention(nn.Module):
         so cu_seqlens retains global packed-document semantics. The inverse
         all-to-all restores the row shard before the output projection.
         """
-        if x.device.type == "mps" and not ulysses_active:
+        if x is not None and x.device.type == "mps" and not ulysses_active:
             return self._forward_mps_streamed_attention(
                 x,
                 rope_cache=rope_cache,
@@ -1622,7 +1636,7 @@ class MiniMaxH3Attention(nn.Module):
                 max_seqlen=max_seqlen,
             )
 
-        total = x.shape[0]
+        total = x.shape[0] if x is not None else x_prequant[0].shape[0]
         qkv, _ = self.qkv_proj(x if x_prequant is None else x_prequant)
         q, k, v = qkv.split(self.local_inner_dim, dim=-1)
         q = q.view(total, self.num_heads, self.head_dim)
@@ -1668,7 +1682,7 @@ class MiniMaxH3Attention(nn.Module):
 
     def _attend(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -1682,7 +1696,7 @@ class MiniMaxH3Attention(nn.Module):
         ring_active: bool,
     ) -> torch.Tensor:
         """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
-        total = x.shape[0]
+        total = q.shape[0]
         if rope_cache is None:
             q, k = _apply_qk_norm(
                 q,
@@ -2049,6 +2063,34 @@ class MiniMaxH3DiTBlock(nn.Module):
                 h = _modulate_scale_shift(
                     h, shift_msa, scale_msa, combined_indices, dtype=_BF16_DTYPE
                 )
+        elif (
+            _accepts_per_token_fp8_input(self.attn.qkv_proj)
+            and not current_platform.is_npu()
+            and x.dtype == _BF16_DTYPE
+            and self.norm1.weight is not None
+            and can_use_rmsnorm_indexed_scale_shift_fp8(
+                x, self.norm1.weight, shift_msa, scale_msa, combined_indices
+            )
+        ):
+            eps = (
+                self.norm1.eps
+                if self.norm1.eps is not None
+                else torch.finfo(x.dtype).eps
+            )
+            need_bf16 = (
+                self.attn.hybrid is not None
+                or self.attn.to_gate_compress is not None
+            )
+            h, h_fp8, h_scales = rmsnorm_indexed_scale_shift_fp8(
+                x,
+                self.norm1.weight,
+                shift_msa,
+                scale_msa,
+                combined_indices,
+                eps,
+                keep_bf16=need_bf16,
+            )
+            h_prequant = (h_fp8, h_scales)
         else:
             h = _modulate_rmsnorm_scale_shift(
                 x,
@@ -2070,6 +2112,27 @@ class MiniMaxH3DiTBlock(nn.Module):
             ulysses_active=ulysses_active,
             ring_active=ring_active,
         )
+        if self._fuses_gate_norm2_fp8(
+            residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
+        ):
+            # the gated residual, norm2 modulation, and per-token FP8 quant in one pass
+            h_fp8, h_scales = indexed_gate_rmsnorm_scale_shift_fp8_(
+                residual,
+                gate_msa,
+                h,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                self.norm2.eps,
+            )
+            return _modulate_gate(
+                residual,
+                gate_mlp,
+                self.mlp((h_fp8, h_scales)),
+                combined_indices,
+                dtype=_BF16_DTYPE,
+            )
         if self._fuses_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
         ):
@@ -2109,6 +2172,30 @@ class MiniMaxH3DiTBlock(nn.Module):
                     h, shift_mlp, scale_mlp, combined_indices, dtype=_BF16_DTYPE
                 )
                 h = self.mlp(h)
+        elif (
+            _accepts_per_token_fp8_input(self.mlp.fc1)
+            and not current_platform.is_npu()
+            and x.dtype == _BF16_DTYPE
+            and self.norm2.weight is not None
+            and can_use_rmsnorm_indexed_scale_shift_fp8(
+                x, self.norm2.weight, shift_mlp, scale_mlp, combined_indices
+            )
+        ):
+            eps = (
+                self.norm2.eps
+                if self.norm2.eps is not None
+                else torch.finfo(x.dtype).eps
+            )
+            _, h_fp8, h_scales = rmsnorm_indexed_scale_shift_fp8(
+                x,
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices,
+                eps,
+                keep_bf16=False,
+            )
+            h = self.mlp((h_fp8, h_scales))
         else:
             h = _modulate_rmsnorm_scale_shift(
                 x,
@@ -2130,6 +2217,28 @@ class MiniMaxH3DiTBlock(nn.Module):
             dtype=_BF16_DTYPE,
         )
 
+    def _fuses_gate_norm2_fp8(
+        self,
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        other: torch.Tensor,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> bool:
+        """Whether the attention's gated residual (in place), fused norm2
+        modulation, and per-token FP8 quantization run as one kernel."""
+        return (
+            not self.preserve_input_for_cache_dit
+            and not current_platform.is_npu()
+            and _accepts_per_token_fp8_input(self.mlp.fc1)
+            and self.norm2.weight is not None
+            and self.norm2.eps is not None
+            and can_use_indexed_gate_rmsnorm_scale_shift_fp8(
+                x, gate, other, self.norm2.weight, shift, scale, indices
+            )
+        )
+
     def _fuses_gate_norm2(
         self,
         x: torch.Tensor,
@@ -2144,6 +2253,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         return (
             not self.preserve_input_for_cache_dit
             and not _accepts_mxfp8_input(self.mlp.fc1)
+            and not _accepts_per_token_fp8_input(self.mlp.fc1)
             and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
             and self.norm2.weight is not None
             and self.norm2.eps is not None

@@ -72,6 +72,11 @@ class MXFP8OnlineLinearMethod(Fp8LinearMethod):
     def accepts_mxfp8_input(self, layer: Module) -> bool:
         return bool(layer.mxfp8)
 
+    def accepts_per_token_fp8_input(self, layer: Module) -> bool:
+        if layer.mxfp8:
+            return False
+        return super().accepts_per_token_fp8_input(layer)
+
     def apply(
         self,
         layer: torch.nn.Module,

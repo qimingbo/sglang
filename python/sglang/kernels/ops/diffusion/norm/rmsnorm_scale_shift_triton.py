@@ -29,6 +29,7 @@ import torch
 import triton  # type: ignore
 import triton.language as tl  # type: ignore
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.numerics import round_bf16_to_fp32
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -366,11 +367,307 @@ def rmsnorm_indexed_scale_shift(
     return _rmsnorm_indexed_scale_shift_cuda(x, weight, shift, scale, indices, eps)
 
 
+@triton.jit
+def _rmsnorm_indexed_scale_shift_fp8_kernel(
+    q_ptr,
+    s_ptr,
+    y_bf16_ptr,
+    x_ptr,
+    w_ptr,
+    scale_ptr,
+    shift_ptr,
+    idx_ptr,
+    mod_row_stride,
+    idx_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    KEEP_BF16: tl.constexpr,
+    BLOCK_SIZE_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE_DIM)
+    mask = cols < DIM
+    mod_ptr = tl.load(idx_ptr + row * idx_stride) * mod_row_stride + cols
+
+    x = tl.load(x_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / DIM + EPS)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    shift = tl.load(shift_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    y = (x * rstd * w) * (1.0 + scale) + shift
+    if KEEP_BF16:
+        tl.store(y_bf16_ptr + row * DIM + cols, y, mask=mask)
+
+    y_masked = tl.where(mask, y, 0.0)
+    amax = tl.max(tl.abs(y_masked), axis=0)
+    q_scale = tl.maximum(amax * (1.0 / 448.0), 1.0e-12)
+    inv_scale = 1.0 / q_scale
+    y_q = tl.minimum(tl.maximum(y_masked * inv_scale, -448.0), 448.0).to(
+        q_ptr.dtype.element_ty
+    )
+    tl.store(q_ptr + row * DIM + cols, y_q, mask=mask)
+    tl.store(s_ptr + row, q_scale)
+
+
+@register_custom_op(
+    op_name="rmsnorm_indexed_scale_shift_fp8_cuda",
+    mutates_args=["out_q", "out_s"],
+)
+def _rmsnorm_indexed_scale_shift_fp8_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    out_q: torch.Tensor,
+    out_s: torch.Tensor,
+) -> None:
+    S, D = x.shape
+    with torch.get_device_module().device(x.device):
+        _rmsnorm_indexed_scale_shift_fp8_kernel[(S,)](
+            out_q,
+            out_s,
+            x,  # unused when KEEP_BF16=False; keeps pointer dtype valid
+            x,
+            weight,
+            scale,
+            shift,
+            indices,
+            scale.stride(0),
+            indices.stride(0),
+            DIM=D,
+            EPS=eps,
+            KEEP_BF16=False,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(D),
+            num_warps=8,
+        )
+
+
+@register_custom_op(
+    op_name="rmsnorm_indexed_scale_shift_fp8_with_bf16_cuda",
+    mutates_args=["out_q", "out_s", "out_bf16"],
+)
+def _rmsnorm_indexed_scale_shift_fp8_with_bf16_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    out_q: torch.Tensor,
+    out_s: torch.Tensor,
+    out_bf16: torch.Tensor,
+) -> None:
+    S, D = x.shape
+    with torch.get_device_module().device(x.device):
+        _rmsnorm_indexed_scale_shift_fp8_kernel[(S,)](
+            out_q,
+            out_s,
+            out_bf16,
+            x,
+            weight,
+            scale,
+            shift,
+            indices,
+            scale.stride(0),
+            indices.stride(0),
+            DIM=D,
+            EPS=eps,
+            KEEP_BF16=True,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(D),
+            num_warps=8,
+        )
+
+
+@triton.jit
+def _indexed_gate_rmsnorm_scale_shift_fp8_kernel(
+    q_ptr,
+    s_ptr,
+    x_ptr,
+    other_ptr,
+    gate_ptr,
+    w_ptr,
+    scale_ptr,
+    shift_ptr,
+    idx_ptr,
+    gate_row_stride,
+    mod_row_stride,
+    idx_stride,
+    DIM: tl.constexpr,
+    EPS: tl.constexpr,
+    BLOCK_SIZE_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE_DIM)
+    mask = cols < DIM
+    index = tl.load(idx_ptr + row * idx_stride)
+
+    # _indexed_gate_bf16_kernel's residual, stored in place at its rounding
+    x = tl.load(x_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + index * gate_row_stride + cols, mask=mask, other=0.0).to(
+        tl.float32
+    )
+    other = tl.load(other_ptr + row * DIM + cols, mask=mask, other=0.0).to(tl.float32)
+    x = (x + round_bf16_to_fp32(gate * other)).to(x_ptr.dtype.element_ty)
+    tl.store(x_ptr + row * DIM + cols, x, mask=mask)
+
+    # RMSNorm + indexed AdaLN + dynamic per-token FP8 quantization in one pass
+    x = x.to(tl.float32)
+    mod_ptr = index * mod_row_stride + cols
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / DIM + EPS)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    scale = tl.load(scale_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    shift = tl.load(shift_ptr + mod_ptr, mask=mask, other=0.0).to(tl.float32)
+    y = (x * rstd * w) * (1.0 + scale) + shift
+
+    y_masked = tl.where(mask, y, 0.0)
+    amax = tl.max(tl.abs(y_masked), axis=0)
+    q_scale = tl.maximum(amax * (1.0 / 448.0), 1.0e-12)
+    inv_scale = 1.0 / q_scale
+    y_q = tl.minimum(tl.maximum(y_masked * inv_scale, -448.0), 448.0).to(
+        q_ptr.dtype.element_ty
+    )
+    tl.store(q_ptr + row * DIM + cols, y_q, mask=mask)
+    tl.store(s_ptr + row, q_scale)
+
+
+@register_custom_op(
+    op_name="indexed_gate_rmsnorm_scale_shift_fp8_cuda",
+    mutates_args=["x", "out_q", "out_s"],
+)
+def _indexed_gate_rmsnorm_scale_shift_fp8_cuda(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    out_q: torch.Tensor,
+    out_s: torch.Tensor,
+) -> None:
+    S, D = x.shape
+    with torch.get_device_module().device(x.device):
+        _indexed_gate_rmsnorm_scale_shift_fp8_kernel[(S,)](
+            out_q,
+            out_s,
+            x,
+            other,
+            gate,
+            weight,
+            scale,
+            shift,
+            indices,
+            gate.stride(0),
+            scale.stride(0),
+            indices.stride(0),
+            DIM=D,
+            EPS=eps,
+            BLOCK_SIZE_DIM=triton.next_power_of_2(D),
+            num_warps=8,
+        )
+
+
+def can_use_rmsnorm_indexed_scale_shift_fp8(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+) -> bool:
+    return (
+        torch.version.hip is None
+        and can_use_rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices)
+        and x.shape[1] % 16 == 0
+        and current_arch().is_sm_at_least(8, 9)
+    )
+
+
+def rmsnorm_indexed_scale_shift_fp8(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+    *,
+    keep_bf16: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Fused ``rmsnorm(x) * (1 + scale[indices]) + shift[indices]`` with dynamic
+    per-token FP8 E4M3 quantization.
+
+    Returns ``(y_bf16 | None, out_q, out_s)`` where ``out_q`` is ``[T, D]``
+    ``float8_e4m3fn`` and ``out_s`` is ``[T, 1]`` ``float32`` per-row scale.
+    """
+    S, D = x.shape
+    out_q = torch.empty((S, D), dtype=torch.float8_e4m3fn, device=x.device)
+    out_s = torch.empty((S, 1), dtype=torch.float32, device=x.device)
+    if keep_bf16:
+        out_bf16 = torch.empty_like(x)
+        _rmsnorm_indexed_scale_shift_fp8_with_bf16_cuda(
+            x, weight, shift, scale, indices, eps, out_q, out_s, out_bf16
+        )
+        return out_bf16, out_q, out_s
+    _rmsnorm_indexed_scale_shift_fp8_cuda(
+        x, weight, shift, scale, indices, eps, out_q, out_s
+    )
+    return None, out_q, out_s
+
+
+def can_use_indexed_gate_rmsnorm_scale_shift_fp8(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+) -> bool:
+    return (
+        torch.version.hip is None
+        and can_use_indexed_gate_rmsnorm_scale_shift(
+            x, gate, other, weight, shift, scale, indices
+        )
+        and x.shape[1] % 16 == 0
+        and current_arch().is_sm_at_least(8, 9)
+    )
+
+
+def indexed_gate_rmsnorm_scale_shift_fp8_(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    other: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place ``indexed_gate_bf16_(x, gate, other, indices)`` followed by
+    fused RMSNorm + indexed AdaLN + per-token FP8 E4M3 quantization in one pass.
+
+    Mutates ``x`` in place and returns ``(out_q, out_s)``.
+    """
+    S, D = x.shape
+    out_q = torch.empty((S, D), dtype=torch.float8_e4m3fn, device=x.device)
+    out_s = torch.empty((S, 1), dtype=torch.float32, device=x.device)
+    _indexed_gate_rmsnorm_scale_shift_fp8_cuda(
+        x, gate, other, weight, shift, scale, indices, eps, out_q, out_s
+    )
+    return out_q, out_s
+
+
 __all__ = [
     "can_use_indexed_gate_rmsnorm_scale_shift",
+    "can_use_indexed_gate_rmsnorm_scale_shift_fp8",
     "can_use_rmsnorm_indexed_scale_shift",
+    "can_use_rmsnorm_indexed_scale_shift_fp8",
     "indexed_gate_rmsnorm_scale_shift_",
+    "indexed_gate_rmsnorm_scale_shift_fp8_",
     "can_use_rmsnorm_scale_shift_per_token",
     "rmsnorm_indexed_scale_shift",
+    "rmsnorm_indexed_scale_shift_fp8",
     "rmsnorm_scale_shift_per_token",
 ]

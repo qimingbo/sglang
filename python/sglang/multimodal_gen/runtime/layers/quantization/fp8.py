@@ -533,12 +533,60 @@ class Fp8LinearMethod(LinearMethodBase):
             # Activations not quantized for marlin.
             del layer.input_scale
 
+    def accepts_per_token_fp8_input(self, layer: torch.nn.Module) -> bool:
+        if (
+            self.block_quant
+            or self.use_marlin
+            or self.use_gfx1250_triton_fp8
+            or not self.cutlass_fp8_supported
+        ):
+            return False
+        if getattr(layer, "input_scale", None) is not None:
+            return False
+        weight = getattr(layer, "weight", None)
+        weight_scale = getattr(layer, "weight_scale", None)
+        return (
+            weight is not None
+            and weight_scale is not None
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.dim() == 2
+            and weight.shape[0] % 16 == 0
+            and weight.shape[1] % 16 == 0
+            and weight_scale.numel() == weight.shape[1]
+        )
+
     def apply(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if isinstance(x, tuple):
+            if self.block_quant:
+                return self.w8a8_block_fp8_linear(
+                    input=x[0],
+                    weight=layer.weight,
+                    block_size=self.quant_config.weight_block_size,
+                    weight_scale=layer.weight_scale_inv,
+                    input_scale=x[1],
+                    bias=bias,
+                )
+            q_x, x_scale = x
+            if not q_x.is_contiguous():
+                q_x = q_x.contiguous()
+            if not x_scale.is_contiguous():
+                x_scale = x_scale.contiguous()
+            return apply_fp8_linear(
+                input=q_x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=x_scale,
+                bias=bias,
+                cutlass_fp8_supported=self.cutlass_fp8_supported,
+                use_per_token_if_dynamic=True,
+                pre_quant_output_dtype=layer.orig_dtype,
+            )
+
         # The activation quantization kernels assert on row-major input, and
         # diffusion backbones routinely pass a permuted view. Normalising at the
         # producer instead would also move the unquantized path's output, by
@@ -588,16 +636,6 @@ class Fp8LinearMethod(LinearMethodBase):
                     bias,
                     x.dtype,
                     True,  # is_vnni
-                )
-
-            if isinstance(x, tuple):
-                return self.w8a8_block_fp8_linear(
-                    input=x[0],
-                    weight=layer.weight,
-                    block_size=self.quant_config.weight_block_size,
-                    weight_scale=layer.weight_scale_inv,
-                    input_scale=x[1],
-                    bias=bias,
                 )
 
             return self.w8a8_block_fp8_linear(

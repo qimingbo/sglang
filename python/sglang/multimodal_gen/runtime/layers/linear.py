@@ -207,6 +207,11 @@ class LinearMethodBase(QuantizeMethodBase):
         block scales)`` tuple for this layer."""
         return False
 
+    def accepts_per_token_fp8_input(self, layer: torch.nn.Module) -> bool:
+        """Whether ``apply`` takes a prequantized ``(e4m3 [M, K], fp32 [M, 1])``
+        per-token FP8 tuple for this layer."""
+        return False
+
     @abstractmethod
     def create_weights(
         self,

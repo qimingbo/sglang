@@ -9,11 +9,15 @@ import torch.nn as nn
 
 from sglang.kernels.ops.diffusion import (
     can_use_indexed_gate_rmsnorm_scale_shift,
+    can_use_indexed_gate_rmsnorm_scale_shift_fp8,
     can_use_rmsnorm_indexed_scale_shift,
+    can_use_rmsnorm_indexed_scale_shift_fp8,
     indexed_gate_bf16_,
     indexed_gate_rmsnorm_scale_shift_,
+    indexed_gate_rmsnorm_scale_shift_fp8_,
     indexed_scale_shift_bf16_,
     rmsnorm_indexed_scale_shift,
+    rmsnorm_indexed_scale_shift_fp8,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -82,6 +86,87 @@ def test_gated_norm_matches_gate_then_norm_bitwise(rows: int, hidden: int) -> No
         x, gate, other, weight, shift, scale, indices, EPS
     )
     assert torch.equal(x, x_ref) and torch.equal(got, ref)
+
+
+def _has_sm89_cuda() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() >= (8, 9)
+    )
+
+
+def _ref_per_token_fp8(y_fp32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    amax = y_fp32.abs().amax(dim=-1, keepdim=True)
+    scale = (amax * (1.0 / 448.0)).clamp(min=1.0e-12)
+    q = (y_fp32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, scale
+
+
+@pytest.mark.skipif(not _has_sm89_cuda(), reason="FP8 e4m3fn kernel requires SM89+ CUDA")
+@pytest.mark.parametrize("hidden", [1024, 5376])
+@pytest.mark.parametrize("rows", [1, 37, 518])
+@pytest.mark.parametrize("keep_bf16", [False, True])
+def test_fp8_matches_fp32_reference(rows: int, hidden: int, keep_bf16: bool) -> None:
+    x, weight, shift, scale, indices = _inputs(rows, hidden, rows + hidden + int(keep_bf16))
+    # Ensure all-zero row produces finite output without NaN/Inf.
+    if rows > 1:
+        x[0].zero_()
+        shift[indices[0]].zero_()
+    assert can_use_rmsnorm_indexed_scale_shift_fp8(x, weight, shift, scale, indices)
+
+    xf = x.float()
+    normed = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + EPS) * weight.float()
+    ref_y = normed * (1 + scale[indices].float()) + shift[indices].float()
+    ref_q, ref_s = _ref_per_token_fp8(ref_y)
+
+    got_bf16, got_q, got_s = rmsnorm_indexed_scale_shift_fp8(
+        x, weight, shift, scale, indices, EPS, keep_bf16=keep_bf16
+    )
+    assert got_q.shape == (rows, hidden) and got_q.dtype == torch.float8_e4m3fn
+    assert got_s.shape == (rows, 1) and got_s.dtype == torch.float32
+    assert got_q.is_contiguous() and got_s.is_contiguous()
+    assert torch.isfinite(got_q.float()).all() and torch.isfinite(got_s).all()
+
+    torch.testing.assert_close(got_s, ref_s, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(
+        got_q.float() * got_s, ref_q.float() * ref_s, rtol=1e-1, atol=2e-2
+    )
+    if keep_bf16:
+        assert got_bf16 is not None and got_bf16.dtype == x.dtype
+        ref_bf16 = rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices, EPS)
+        assert torch.equal(got_bf16, ref_bf16)
+    else:
+        assert got_bf16 is None
+
+
+@pytest.mark.skipif(not _has_sm89_cuda(), reason="FP8 e4m3fn kernel requires SM89+ CUDA")
+@pytest.mark.parametrize("hidden", [1024, 5376])
+@pytest.mark.parametrize("rows", [1, 37, 518])
+def test_gated_norm_fp8_matches_gate_then_norm_fp8_bitwise(
+    rows: int, hidden: int
+) -> None:
+    x, weight, shift, scale, indices = _inputs(rows, hidden, rows * hidden)
+    g = torch.Generator(device="cuda").manual_seed(rows)
+    other = (4 * torch.randn(rows, hidden, device="cuda", generator=g)).to(
+        torch.bfloat16
+    )
+    gate = (torch.randn(3, 6 * hidden, device="cuda", generator=g)).to(torch.bfloat16)[
+        :, 2 * hidden : 3 * hidden
+    ]
+    assert can_use_indexed_gate_rmsnorm_scale_shift_fp8(
+        x, gate, other, weight, shift, scale, indices
+    )
+    x_ref = indexed_gate_bf16_(x.clone(), gate, other, indices)
+    _, ref_q, ref_s = rmsnorm_indexed_scale_shift_fp8(
+        x_ref, weight, shift, scale, indices, EPS, keep_bf16=False
+    )
+    got_q, got_s = indexed_gate_rmsnorm_scale_shift_fp8_(
+        x, gate, other, weight, shift, scale, indices, EPS
+    )
+    assert torch.equal(x, x_ref)
+    assert torch.equal(got_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(got_s, ref_s)
 
 
 if __name__ == "__main__":
