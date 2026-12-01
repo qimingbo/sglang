@@ -135,7 +135,11 @@ def test_fp8_matches_fp32_reference(rows: int, hidden: int, keep_bf16: bool) -> 
     if keep_bf16:
         assert got_bf16 is not None and got_bf16.dtype == x.dtype
         ref_bf16 = rmsnorm_indexed_scale_shift(x, weight, shift, scale, indices, EPS)
-        assert torch.equal(got_bf16, ref_bf16)
+        # Different Triton kernel layouts can change the fp32 reduction order by
+        # 1 ULP, flipping boundary values by at most one bf16 rounding step.
+        torch.testing.assert_close(
+            got_bf16.float(), ref_bf16.float(), rtol=2**-7, atol=2**-7
+        )
     else:
         assert got_bf16 is None
 
