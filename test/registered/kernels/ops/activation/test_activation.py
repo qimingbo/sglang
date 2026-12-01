@@ -7,9 +7,12 @@ import torch.nn.functional as F
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.activation.activation import (
     SUPPORTED_ACTIVATIONS,
+    can_use_silu_and_mul_fp8,
     relu2,
     run_activation,
+    silu_and_mul_fp8,
     silu_and_mul_with_activation_rounding,
+    silu_and_mul_with_activation_rounding_fp8,
 )
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -361,6 +364,66 @@ def test_swiglu_oai_split_is_the_marlin_gpt_oss_activation() -> None:
     bf16_err = (gpt_oss(x).float() - reference).abs().max()
     assert fused_err <= bf16_err, (fused_err, bf16_err)
     torch.testing.assert_close(out.float(), reference, rtol=1.6e-2, atol=1e-2)
+
+
+def _has_sm89_cuda() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() >= (8, 9)
+    )
+
+
+def _ref_per_token_fp8(y_fp32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    amax = y_fp32.abs().amax(dim=-1, keepdim=True)
+    scale = (amax * (1.0 / 448.0)).clamp(min=1.0e-12)
+    q = (y_fp32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, scale
+
+
+@pytest.mark.skipif(not _has_sm89_cuda(), reason="FP8 e4m3fn kernel requires SM89+ CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 32),
+        (37, 2048),
+        (518, 28672),  # MiniMax-H3 fc1 -> fc2 shape (SMEM single-pass path)
+        (4, 65536),  # hidden=32768 > 48 KiB SMEM budget (two-pass fallback path)
+    ],
+)
+@pytest.mark.parametrize("with_rounding", [False, True])
+def test_silu_and_mul_per_token_fp8(
+    dtype: torch.dtype,
+    shape: tuple[int, int],
+    with_rounding: bool,
+) -> None:
+    g = torch.Generator(device="cuda").manual_seed(shape[0] + shape[1])
+    x = (2.0 * torch.randn(shape, device="cuda", generator=g)).to(dtype)
+    # Exercise all-zero row to verify finite scale and zero FP8 output.
+    if shape[0] > 1:
+        x[0].zero_()
+    assert can_use_silu_and_mul_fp8(x)
+
+    if with_rounding:
+        ref_act = silu_and_mul_with_activation_rounding(x)
+        got_q, got_s = silu_and_mul_with_activation_rounding_fp8(x)
+    else:
+        ref_act = run_activation("silu", x, None)
+        got_q, got_s = silu_and_mul_fp8(x)
+
+    ref_q, ref_s = _ref_per_token_fp8(ref_act.float())
+    expected_hidden = shape[1] // 2
+    assert got_q.shape == (shape[0], expected_hidden)
+    assert got_q.dtype == torch.float8_e4m3fn and got_q.is_contiguous()
+    assert got_s.shape == (shape[0], 1)
+    assert got_s.dtype == torch.float32 and got_s.is_contiguous()
+    assert torch.isfinite(got_q.float()).all() and torch.isfinite(got_s).all()
+
+    torch.testing.assert_close(got_s, ref_s, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(
+        got_q.float() * got_s, ref_q.float() * ref_s, rtol=1e-1, atol=2e-2
+    )
 
 
 if __name__ == "__main__":

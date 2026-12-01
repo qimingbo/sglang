@@ -2,6 +2,8 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/activation.cuh>
+#include <sgl_kernel/cta.cuh>
+#include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -201,6 +203,127 @@ __global__ void __launch_bounds__(kSiluTableThreads)
   PDLTriggerSecondary<kUsePDL>();
 }
 
+#ifndef USE_ROCM
+struct ActivationFP8Params {
+  const void* __restrict__ input;
+  fp8_e4m3_t* __restrict__ out_q;
+  float* __restrict__ out_s;
+  uint32_t hidden_dim;
+  uint32_t num_tokens;
+};
+
+// One CTA per token row so the per-token amax reduction stays CTA-local.
+// When hidden_dim * sizeof(T) fits in default dynamic shared memory (<= 48 KiB
+// minus reduction scratch, covering hidden_dim up to 24,448 in BF16/FP16),
+// kUseSmemCache=true caches the activated row in shared memory and avoids a
+// second HBM read of the 2*hidden_dim input tensor.
+template <
+    typename T,
+    ActivationKind kAct,
+    bool kUsePDL,
+    bool kFastMath,
+    bool kRoundActivation,
+    bool kUseSmemCache>
+__global__ void act_and_mul_per_token_fp8_cta_kernel(const __grid_constant__ ActivationFP8Params params) {
+  using namespace device;
+  constexpr uint32_t kVecSize = 16 / sizeof(T);
+  using vec_t = AlignedVector<T, kVecSize>;
+  using out_vec_t = AlignedVector<fp8_e4m3_t, kVecSize>;
+
+  const uint32_t token_id = blockIdx.x;
+  if (token_id >= params.num_tokens) return;
+
+  const uint32_t num_vecs = params.hidden_dim / kVecSize;
+  const int64_t row_in_vec_base = static_cast<int64_t>(token_id) * (static_cast<int64_t>(num_vecs) * 2);
+  const int64_t row_out_vec_base = static_cast<int64_t>(token_id) * static_cast<int64_t>(num_vecs);
+
+  PDLWaitPrimary<kUsePDL>();
+  const auto input = assume_global(const_cast<void*>(params.input));
+
+  extern __shared__ uint4 dynamic_smem[];
+  T* smem_buf = reinterpret_cast<T*>(dynamic_smem);
+
+  float max_value = 0.0f;
+  for (uint32_t i = threadIdx.x; i < num_vecs; i += blockDim.x) {
+    vec_t gate, up;
+    gate.load(input, row_in_vec_base + i);
+    up.load(input, row_in_vec_base + num_vecs + i);
+    vec_t act_vec;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecSize; ++j) {
+      const float gate_f32 = device::cast<fp32_t>(gate[j]);
+      const float up_f32 = device::cast<fp32_t>(up[j]);
+      float prod_f32;
+      if constexpr (kRoundActivation) {
+        const T activated = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32));
+        const T prod_t = device::cast<T>(device::cast<fp32_t>(activated) * up_f32);
+        act_vec[j] = prod_t;
+        prod_f32 = device::cast<fp32_t>(prod_t);
+      } else {
+        prod_f32 = apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32;
+        if constexpr (kUseSmemCache) {
+          const T prod_t = device::cast<T>(prod_f32);
+          act_vec[j] = prod_t;
+          prod_f32 = device::cast<fp32_t>(prod_t);
+        }
+      }
+      max_value = math::max(max_value, math::abs(prod_f32));
+    }
+    if constexpr (kUseSmemCache) {
+      act_vec.store(smem_buf, i);
+    }
+  }
+
+  __shared__ float reduction_smem[32];
+  __shared__ float scale_inv_smem;
+  cta::reduce_max(max_value, reduction_smem);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    constexpr float kMinScale = 1.0e-12f;
+    const float scale = math::max(reduction_smem[0] * (1.0f / math::FP8_E4M3_MAX), kMinScale);
+    params.out_s[token_id] = scale;
+    scale_inv_smem = 1.0f / scale;
+  }
+  __syncthreads();
+  const float scale_inv = scale_inv_smem;
+
+  for (uint32_t i = threadIdx.x; i < num_vecs; i += blockDim.x) {
+    out_vec_t out_vec;
+    if constexpr (kUseSmemCache) {
+      vec_t act_vec;
+      act_vec.load(smem_buf, i);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const float value = device::cast<fp32_t>(act_vec[j]) * scale_inv;
+        out_vec[j] = static_cast<fp8_e4m3_t>(
+            math::max(math::min(value, math::FP8_E4M3_MAX), -math::FP8_E4M3_MAX));
+      }
+    } else {
+      vec_t gate, up;
+      gate.load(input, row_in_vec_base + i);
+      up.load(input, row_in_vec_base + num_vecs + i);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecSize; ++j) {
+        const float gate_f32 = device::cast<fp32_t>(gate[j]);
+        const float up_f32 = device::cast<fp32_t>(up[j]);
+        float prod_f32;
+        if constexpr (kRoundActivation) {
+          const T activated = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32));
+          prod_f32 = device::cast<fp32_t>(device::cast<T>(device::cast<fp32_t>(activated) * up_f32));
+        } else {
+          prod_f32 = apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32;
+        }
+        const float value = prod_f32 * scale_inv;
+        out_vec[j] = static_cast<fp8_e4m3_t>(
+            math::max(math::min(value, math::FP8_E4M3_MAX), -math::FP8_E4M3_MAX));
+      }
+    }
+    out_vec.store(params.out_q, row_out_vec_base + i);
+  }
+  PDLTriggerSecondary<kUsePDL>();
+}
+#endif
+
 // kFastMath = false reproduces eager PyTorch's activations.
 template <typename T, bool kUsePDL, bool kFastMath>
 struct ActivationKernel {
@@ -344,6 +467,115 @@ struct ActivationKernel {
   static void run_activation_with_rounding_input_inplace(
       const tvm::ffi::TensorView input, const tvm::ffi::TensorView out, std::string type) {
     launch<true, true>(input, out, type, /*expert_ids=*/nullptr, /*expert_step=*/1);
+  }
+
+#ifndef USE_ROCM
+  using fp8_kernel_fn_t =
+      decltype(&act_and_mul_per_token_fp8_cta_kernel<T, ActivationKind::kSiLU, kUsePDL, kFastMath, false, true>);
+
+  template <bool kRoundActivation, bool kUseSmemCache>
+  static fp8_kernel_fn_t select_fp8_kernel(const std::string& type) {
+    using namespace host;
+    if (type == "silu") {
+      return act_and_mul_per_token_fp8_cta_kernel<
+          T,
+          ActivationKind::kSiLU,
+          kUsePDL,
+          kFastMath,
+          kRoundActivation,
+          kUseSmemCache>;
+    } else if (type == "gelu") {
+      return act_and_mul_per_token_fp8_cta_kernel<
+          T,
+          ActivationKind::kGELU,
+          kUsePDL,
+          kFastMath,
+          kRoundActivation,
+          kUseSmemCache>;
+    } else if (type == "gelu_tanh") {
+      return act_and_mul_per_token_fp8_cta_kernel<
+          T,
+          ActivationKind::kGELUTanh,
+          kUsePDL,
+          kFastMath,
+          kRoundActivation,
+          kUseSmemCache>;
+    } else {
+      Panic("unsupported activation type: ", type);
+    }
+    return nullptr;
+  }
+
+  template <bool kRoundActivation>
+  static void launch_per_token_fp8(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out_q,
+      const tvm::ffi::TensorView out_s,
+      const std::string& type) {
+    using namespace host;
+    constexpr uint32_t kFP8VecSize = 16 / sizeof(T);
+    constexpr std::size_t kMaxSmemCacheBytes = 48 * 1024 - 256;
+
+    auto N = SymbolicSize{"num_tokens"};
+    auto D_in = SymbolicSize{"input_width"};
+    auto D_out = SymbolicSize{"output_width"};
+    auto device_ = SymbolicDevice{};
+    device_.set_options<kDLGPU>();
+
+    TensorMatcher({N, D_in}).with_dtype<T>().with_device(device_).verify(input);
+    TensorMatcher({N, D_out}).with_dtype<fp8_e4m3_t>().with_device(device_).verify(out_q);
+    TensorMatcher({N, 1}).with_dtype<fp32_t>().with_device(device_).verify(out_s);
+
+    const auto hidden_size = static_cast<uint32_t>(D_out.unwrap());
+    const auto num_tokens = static_cast<uint32_t>(N.unwrap());
+    const auto device = device_.unwrap();
+    if (num_tokens == 0) return;
+    RuntimeCheck(hidden_size > 0 && hidden_size * 2 == D_in.unwrap(), "invalid activation dimension");
+    RuntimeCheck(hidden_size % kFP8VecSize == 0, "hidden size must be divisible by vector size");
+    RuntimeCheck(
+        N.unwrap() <= static_cast<int64_t>(std::numeric_limits<int32_t>::max()),
+        "num_tokens exceeds CUDA grid x limit");
+
+    const auto params = ActivationFP8Params{
+        .input = input.data_ptr(),
+        .out_q = static_cast<fp8_e4m3_t*>(out_q.data_ptr()),
+        .out_s = static_cast<float*>(out_s.data_ptr()),
+        .hidden_dim = hidden_size,
+        .num_tokens = num_tokens,
+    };
+    const std::size_t smem_bytes = static_cast<std::size_t>(hidden_size) * sizeof(T);
+    if (smem_bytes <= kMaxSmemCacheBytes) {
+      const auto kernel = select_fp8_kernel<kRoundActivation, true>(type);
+      LaunchKernel(num_tokens, kBlockSize, device, smem_bytes).enable_pdl(kUsePDL)(kernel, params);
+    } else {
+      const auto kernel = select_fp8_kernel<kRoundActivation, false>(type);
+      LaunchKernel(num_tokens, kBlockSize, device).enable_pdl(kUsePDL)(kernel, params);
+    }
+  }
+#endif
+
+  static void run_activation_per_token_fp8(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out_q,
+      const tvm::ffi::TensorView out_s,
+      std::string type) {
+#ifdef USE_ROCM
+    host::Panic("per-token FP8 activation fusion is supported on CUDA only");
+#else
+    launch_per_token_fp8<false>(input, out_q, out_s, type);
+#endif
+  }
+
+  static void run_activation_with_rounding_per_token_fp8(
+      const tvm::ffi::TensorView input,
+      const tvm::ffi::TensorView out_q,
+      const tvm::ffi::TensorView out_s,
+      std::string type) {
+#ifdef USE_ROCM
+    host::Panic("per-token FP8 activation fusion is supported on CUDA only");
+#else
+    launch_per_token_fp8<true>(input, out_q, out_s, type);
+#endif
   }
 
   static void build_silu_rounding_table(const tvm::ffi::TensorView table) {

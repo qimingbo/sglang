@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import (
     cache_once,
     is_arch_support_pdl,
@@ -56,6 +57,14 @@ def activation_module(dtype: torch.dtype, *, fast_math: bool) -> Module:
             (
                 "run_silu_and_mul_rounded_table_input_inplace",
                 f"ActivationKernel<{args}>::run_silu_and_mul_rounded_table_input_inplace",
+            ),
+            (
+                "run_activation_per_token_fp8",
+                f"ActivationKernel<{args}>::run_activation_per_token_fp8",
+            ),
+            (
+                "run_activation_with_rounding_per_token_fp8",
+                f"ActivationKernel<{args}>::run_activation_with_rounding_per_token_fp8",
             ),
         ],
     )
@@ -319,6 +328,103 @@ def silu_and_mul_with_activation_rounding_(input: torch.Tensor) -> torch.Tensor:
     hidden_size = input.shape[-1] // 2
     _run_silu_and_mul_with_rounding_inplace(input)
     return input[..., :hidden_size]
+
+
+@register_custom_op(mutates_args=["out_q", "out_s"])
+def _run_activation_per_token_fp8_inplace(
+    op_name: str,
+    input: torch.Tensor,
+    out_q: torch.Tensor,
+    out_s: torch.Tensor,
+) -> None:
+    hidden_size = input.shape[-1] // 2
+    module = activation_module(input.dtype, fast_math=True)
+    module.run_activation_per_token_fp8(
+        input.view(-1, hidden_size * 2),
+        out_q.view(-1, hidden_size),
+        out_s.view(-1, 1),
+        op_name,
+    )
+
+
+@register_custom_op(mutates_args=["out_q", "out_s"])
+def _run_activation_with_rounding_per_token_fp8_inplace(
+    op_name: str,
+    input: torch.Tensor,
+    out_q: torch.Tensor,
+    out_s: torch.Tensor,
+) -> None:
+    hidden_size = input.shape[-1] // 2
+    module = activation_module(input.dtype, fast_math=False)
+    module.run_activation_with_rounding_per_token_fp8(
+        input.view(-1, hidden_size * 2),
+        out_q.view(-1, hidden_size),
+        out_s.view(-1, 1),
+        op_name,
+    )
+
+
+def can_use_silu_and_mul_fp8(input: torch.Tensor) -> bool:
+    """Whether ``input`` can run the fused CUDA SiLU+mul + per-token FP8 kernel."""
+    return (
+        torch.version.hip is None
+        and input.is_cuda
+        and input.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and input.is_contiguous()
+        and input.numel() > 0
+        and input.shape[-1] % 2 == 0
+        and (input.shape[-1] // 2) % 16 == 0
+        and current_arch().is_sm_at_least(8, 9)
+    )
+
+
+def silu_and_mul_fp8(
+    input: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``silu(gate) * up`` with dynamic per-token FP8 E4M3 quantization.
+
+    Returns ``(out_q, out_s)`` where ``out_q`` has shape ``(*input.shape[:-1], D)``
+    with dtype ``float8_e4m3fn`` and ``out_s`` has shape ``(*input.shape[:-1], 1)``
+    with dtype ``float32``.
+    """
+    hidden_size = input.shape[-1] // 2
+    out_q = torch.empty(
+        (*input.shape[:-1], hidden_size),
+        dtype=torch.float8_e4m3fn,
+        device=input.device,
+    )
+    out_s = torch.empty(
+        (*input.shape[:-1], 1),
+        dtype=torch.float32,
+        device=input.device,
+    )
+    _run_activation_per_token_fp8_inplace("silu", input, out_q, out_s)
+    return out_q, out_s
+
+
+def silu_and_mul_with_activation_rounding_fp8(
+    input: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``silu(gate) * up`` preserving input-dtype activation rounding
+    followed by dynamic per-token FP8 E4M3 quantization.
+
+    Returns ``(out_q, out_s)`` where ``out_q`` has shape ``(*input.shape[:-1], D)``
+    with dtype ``float8_e4m3fn`` and ``out_s`` has shape ``(*input.shape[:-1], 1)``
+    with dtype ``float32``.
+    """
+    hidden_size = input.shape[-1] // 2
+    out_q = torch.empty(
+        (*input.shape[:-1], hidden_size),
+        dtype=torch.float8_e4m3fn,
+        device=input.device,
+    )
+    out_s = torch.empty(
+        (*input.shape[:-1], 1),
+        dtype=torch.float32,
+        device=input.device,
+    )
+    _run_activation_with_rounding_per_token_fp8_inplace("silu", input, out_q, out_s)
+    return out_q, out_s
 
 
 def gelu_and_mul_with_activation_rounding(

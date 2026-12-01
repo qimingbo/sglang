@@ -214,3 +214,13 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
     )
 )
+for _fn in ("silu_and_mul_fp8", "silu_and_mul_with_activation_rounding_fp8"):
+    register_kernel(
+        KernelSpec(
+            op=f"activation.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.activation.activation:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+        )
+    )
+del _fn

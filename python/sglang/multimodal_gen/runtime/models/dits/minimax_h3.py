@@ -19,8 +19,10 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 
 from sglang.kernels.ops.activation.activation import (
+    can_use_silu_and_mul_fp8,
     silu_and_mul_with_activation_rounding,
     silu_and_mul_with_activation_rounding_,
+    silu_and_mul_with_activation_rounding_fp8,
 )
 from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     can_use_silu_mul_mxfp8,
@@ -1824,6 +1826,9 @@ class MiniMaxH3MLP(nn.Module):
         hidden, _ = self.fc1(x)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
+            return out
+        if _accepts_per_token_fp8_input(self.fc2) and can_use_silu_and_mul_fp8(hidden):
+            out, _ = self.fc2(silu_and_mul_with_activation_rounding_fp8(hidden))
             return out
         if (
             self._npu_swiglu is not None
