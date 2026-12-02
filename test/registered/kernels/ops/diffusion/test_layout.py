@@ -23,6 +23,7 @@ from sglang.kernels.ops.diffusion import (
     build_inv_indices,
     can_use_nearest_upsample_nhwc,
     can_use_usp_merge_heads,
+    can_use_usp_merge_heads_fp8,
     cat_pad_channels_last_3d,
     copy_head_groups,
     dup_up3d_add,
@@ -38,6 +39,7 @@ from sglang.kernels.ops.diffusion import (
     nearest_upsample_nhwc,
     pack_qkv_destination_major,
     usp_merge_heads,
+    usp_merge_heads_fp8,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends import (
     flash_attn as _fa_backend,
@@ -128,6 +130,79 @@ def test_usp_merge_heads_unsupported_inputs_use_exact_fallback():
     with patch.object(torch.version, "hip", "6.3"):
         assert not can_use_usp_merge_heads(x)
         assert torch.equal(usp_merge_heads(x), x.permute(2, 1, 0, 3, 4).contiguous())
+
+
+def _has_sm89_cuda() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability() >= (8, 9)
+    )
+
+
+def _ref_per_token_fp8(y_fp32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    amax = y_fp32.abs().amax(dim=-1, keepdim=True)
+    scale = (amax * (1.0 / 448.0)).clamp(min=1.0e-12)
+    q = (y_fp32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, scale
+
+
+@pytest.mark.skipif(not _has_sm89_cuda(), reason="FP8 e4m3fn kernel requires SM89+ CUDA")
+@pytest.mark.parametrize(
+    "world,seq,batch,h_local,head_dim",
+    [
+        (8, 518, 1, 7, 128),  # MiniMax-H3 real shape (single-pass SMEM 14 KiB)
+        (4, 17, 2, 3, 64),  # multi-batch vectorized path
+        (8, 3, 1, 32, 128),  # row_elems=32768 > 48 KiB SMEM (two-pass fallback)
+        (4, 5, 1, 4, 12),  # head_dim % 8 != 0 (scalar CTA fallback)
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_usp_merge_heads_fp8(dtype, world, seq, batch, h_local, head_dim):
+    generator = torch.Generator(device=DEVICE).manual_seed(4321 + seq + head_dim)
+    x = (
+        2.0
+        * torch.randn(
+            world,
+            seq,
+            batch,
+            h_local,
+            head_dim,
+            dtype=dtype,
+            device=DEVICE,
+            generator=generator,
+        )
+    )
+    # Exercise an all-zero token row (b=0, s=0) to verify finite scale and zero FP8 output.
+    x[:, 0, 0, :, :].zero_()
+    assert can_use_usp_merge_heads_fp8(x)
+
+    out_q, out_s = usp_merge_heads_fp8(x)
+    assert out_q.shape == (batch, seq, world, h_local, head_dim)
+    assert out_q.dtype == torch.float8_e4m3fn and out_q.is_contiguous()
+    assert out_s.shape == (batch, seq, 1)
+    assert out_s.dtype == torch.float32 and out_s.is_contiguous()
+    assert torch.isfinite(out_q.float()).all() and torch.isfinite(out_s).all()
+
+    ref_merged = x.permute(2, 1, 0, 3, 4).contiguous().reshape(batch * seq, -1)
+    ref_q, ref_s = _ref_per_token_fp8(ref_merged.float())
+
+    got_q_2d = out_q.reshape(batch * seq, -1)
+    got_s_2d = out_s.reshape(batch * seq, 1)
+    torch.testing.assert_close(got_s_2d, ref_s, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(
+        got_q_2d.float() * got_s_2d, ref_q.float() * ref_s, rtol=1e-1, atol=2e-2
+    )
+
+
+def test_usp_merge_heads_fp8_rejects_unsupported_inputs():
+    x = torch.randn(2, 4, 1, 4, 64, dtype=torch.bfloat16, device=DEVICE)
+    for value in (x.transpose(0, 1), x[:0]):
+        assert not can_use_usp_merge_heads_fp8(value)
+    unaligned = torch.randn(2, 4, 1, 1, 12, dtype=torch.bfloat16, device=DEVICE)
+    assert not can_use_usp_merge_heads_fp8(unaligned)
+    with patch.object(torch.version, "hip", "6.3"):
+        assert not can_use_usp_merge_heads_fp8(x)
 
 
 # ---------------------------------------------------------------------------

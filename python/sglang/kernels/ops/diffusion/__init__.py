@@ -610,6 +610,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.usp_merge_heads_fp8",
+        KernelBackend.JIT,
+        "layout.usp_relayout_jit:usp_merge_heads_fp8",
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+    ),
+    (
         "diffusion.minimax_h3_vae_temporal_blend_write",
         KernelBackend.JIT,
         "layout.minimax_h3_vae_output_jit:minimax_h3_vae_temporal_blend_write",
@@ -929,7 +935,9 @@ _EXPORTS: dict[str, str] = {
     "vdn_linear_epilogue": "attention.vdn_linear_branch_triton",
     "indexed_scale_shift_mxfp8_": "modulate.indexed_scale_shift_mxfp8_triton",
     "can_use_usp_merge_heads": "layout.usp_relayout_jit",
+    "can_use_usp_merge_heads_fp8": "layout.usp_relayout_jit",
     "usp_merge_heads": "layout.usp_relayout_jit",
+    "usp_merge_heads_fp8": "layout.usp_relayout_jit",
     "can_use_minimax_h3_vae_denorm_clamp": "layout.minimax_h3_vae_output_jit",
     "can_use_minimax_h3_vae_temporal_blend_write": "layout.minimax_h3_vae_output_jit",
     "minimax_h3_vae_denorm_clamp": "layout.minimax_h3_vae_output_jit",

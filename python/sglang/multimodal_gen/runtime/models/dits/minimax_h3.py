@@ -1106,7 +1106,8 @@ def _minimax_h3_attention_core_impl(
     subblock_sparse_query_block_mask: torch.Tensor | None = None,
     ring_active: bool = False,
     gate_compress: torch.Tensor | None = None,
-) -> torch.Tensor:
+    return_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Dynamic varlen attention and Ulysses/Ring collectives.
 
     This is the narrow BCG break point: projections, normalization, RoPE,
@@ -1170,7 +1171,14 @@ def _minimax_h3_attention_core_impl(
         else:
             out = attn_result
         if ulysses_active:
-            out = _usp_output_all_to_all(out[None], head_dim=2)[0]
+            merged = _usp_output_all_to_all(
+                out[None],
+                head_dim=2,
+                return_fp8=return_fp8 and not fold_after_exchange,
+            )
+            if isinstance(merged, tuple):
+                return merged[0][0], merged[1][0]
+            out = merged[0]
         if fold_after_exchange:
             from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
                 vsa_h3_fold_gate,
@@ -1262,7 +1270,12 @@ def _minimax_h3_attention_core_impl(
                 **extra_kwargs,
             )
     if ulysses_active:
-        out = _usp_output_all_to_all(out[None], head_dim=2)[0]
+        merged = _usp_output_all_to_all(
+            out[None], head_dim=2, return_fp8=return_fp8
+        )
+        if isinstance(merged, tuple):
+            return merged[0][0], merged[1][0]
+        out = merged[0]
     return out
 
 
@@ -1666,6 +1679,11 @@ class MiniMaxH3Attention(nn.Module):
         # are untraceable, and the traceable fallback is slower than eager, so a
         # compiled DiT runs this section eager and compiles around it.
         attend = self._attend_eager if torch.compiler.is_compiling() else self._attend
+        want_fp8_out = (
+            ulysses_active
+            and not current_platform.is_npu()
+            and _accepts_per_token_fp8_input(self.out_proj)
+        )
         out = attend(
             x,
             q,
@@ -1678,6 +1696,7 @@ class MiniMaxH3Attention(nn.Module):
             subblock_sparse_query_block_mask=subblock_sparse_query_block_mask,
             ulysses_active=ulysses_active,
             ring_active=ring_active,
+            return_fp8=want_fp8_out,
         )
         out, _ = self.out_proj(out)
         return out
@@ -1696,7 +1715,8 @@ class MiniMaxH3Attention(nn.Module):
         subblock_sparse_query_block_mask: torch.Tensor | None,
         ulysses_active: bool,
         ring_active: bool,
-    ) -> torch.Tensor:
+        return_fp8: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """q/k/v [T, heads, head_dim] -> attention output [T, heads * head_dim]."""
         total = q.shape[0]
         if rope_cache is None:
@@ -1768,7 +1788,12 @@ class MiniMaxH3Attention(nn.Module):
         if self.bcg_breakpoint and is_in_breakable_cuda_graph():
             out = _minimax_h3_attention_core_bcg(self, q, k, v, **core_kwargs)
         else:
-            out = _minimax_h3_attention_core_impl(self, q, k, v, **core_kwargs)
+            out = _minimax_h3_attention_core_impl(
+                self, q, k, v, **core_kwargs, return_fp8=return_fp8
+            )
+        if isinstance(out, tuple):
+            q_out, s_out = out
+            return q_out.reshape(total, self.num_heads * self.head_dim), s_out
         return out.reshape(total, self.num_heads * self.head_dim)
 
     _attend_eager = torch.compiler.disable(_attend)

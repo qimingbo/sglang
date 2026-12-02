@@ -9,7 +9,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor.experimental._attention import _cp_options
 
-from sglang.kernels.ops.diffusion import pack_qkv_destination_major, usp_merge_heads
+from sglang.kernels.ops.diffusion import (
+    can_use_usp_merge_heads_fp8,
+    pack_qkv_destination_major,
+    usp_merge_heads,
+    usp_merge_heads_fp8,
+)
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -721,7 +726,12 @@ def _usp_input_all_to_all_varlen(
     return x
 
 
-def _usp_output_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
+def _usp_output_all_to_all(
+    x: torch.Tensor,
+    head_dim: int = 1,
+    *,
+    return_fp8: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     Perform Ulysses-style output all-to-all over the head dimension (inverse of input).
 
@@ -785,6 +795,13 @@ def _usp_output_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
         x = x.permute(2, 0, 3, 1, 4).contiguous().reshape(b, h_global, s_local, d)
     else:  # head_dim == 2
         # Shape transition: [world_size, s_local, b, h_local, d] -> [b, s_local, world_size, h_local, d]
+        if (
+            return_fp8
+            and not torch.compiler.is_compiling()
+            and can_use_usp_merge_heads_fp8(x)
+        ):
+            q, scale = usp_merge_heads_fp8(x)
+            return q.reshape(b, s_local, h_global, d), scale
         x = usp_merge_heads(x).reshape(b, s_local, h_global, d)
 
     return x
