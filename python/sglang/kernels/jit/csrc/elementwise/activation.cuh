@@ -253,21 +253,17 @@ __global__ void act_and_mul_per_token_fp8_cta_kernel(const __grid_constant__ Act
     for (uint32_t j = 0; j < kVecSize; ++j) {
       const float gate_f32 = device::cast<fp32_t>(gate[j]);
       const float up_f32 = device::cast<fp32_t>(up[j]);
-      float prod_f32;
+      T prod_t;
       if constexpr (kRoundActivation) {
         const T activated = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32));
-        const T prod_t = device::cast<T>(device::cast<fp32_t>(activated) * up_f32);
-        act_vec[j] = prod_t;
-        prod_f32 = device::cast<fp32_t>(prod_t);
+        prod_t = device::cast<T>(device::cast<fp32_t>(activated) * up_f32);
       } else {
-        prod_f32 = apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32;
-        if constexpr (kUseSmemCache) {
-          const T prod_t = device::cast<T>(prod_f32);
-          act_vec[j] = prod_t;
-          prod_f32 = device::cast<fp32_t>(prod_t);
-        }
+        prod_t = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32);
       }
-      max_value = math::max(max_value, math::abs(prod_f32));
+      if constexpr (kUseSmemCache) {
+        act_vec[j] = prod_t;
+      }
+      max_value = math::max(max_value, math::abs(device::cast<fp32_t>(prod_t)));
     }
     if constexpr (kUseSmemCache) {
       act_vec.store(smem_buf, i);
@@ -306,14 +302,14 @@ __global__ void act_and_mul_per_token_fp8_cta_kernel(const __grid_constant__ Act
       for (uint32_t j = 0; j < kVecSize; ++j) {
         const float gate_f32 = device::cast<fp32_t>(gate[j]);
         const float up_f32 = device::cast<fp32_t>(up[j]);
-        float prod_f32;
+        T prod_t;
         if constexpr (kRoundActivation) {
           const T activated = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32));
-          prod_f32 = device::cast<fp32_t>(device::cast<T>(device::cast<fp32_t>(activated) * up_f32));
+          prod_t = device::cast<T>(device::cast<fp32_t>(activated) * up_f32);
         } else {
-          prod_f32 = apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32;
+          prod_t = device::cast<T>(apply_activation_f32<kAct, kFastMath>(gate_f32) * up_f32);
         }
-        const float value = prod_f32 * scale_inv;
+        const float value = device::cast<fp32_t>(prod_t) * scale_inv;
         out_vec[j] = static_cast<fp8_e4m3_t>(
             math::max(math::min(value, math::FP8_E4M3_MAX), -math::FP8_E4M3_MAX));
       }

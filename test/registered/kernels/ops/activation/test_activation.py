@@ -377,7 +377,8 @@ def _has_sm89_cuda() -> bool:
 def _ref_per_token_fp8(y_fp32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     amax = y_fp32.abs().amax(dim=-1, keepdim=True)
     scale = (amax * (1.0 / 448.0)).clamp(min=1.0e-12)
-    q = (y_fp32 / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    scale_inv = 1.0 / scale
+    q = (y_fp32 * scale_inv).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
     return q, scale
 
 
@@ -421,8 +422,9 @@ def test_silu_and_mul_per_token_fp8(
     assert torch.isfinite(got_q.float()).all() and torch.isfinite(got_s).all()
 
     torch.testing.assert_close(got_s, ref_s, rtol=1e-4, atol=1e-6)
+    # FP8 E4M3 has 3 mantissa bits (up to 1/8 = 12.5% per 1-ULP step).
     torch.testing.assert_close(
-        got_q.float() * got_s, ref_q.float() * ref_s, rtol=1e-1, atol=2e-2
+        got_q.float() * got_s, ref_q.float() * ref_s, rtol=0.13, atol=2e-2
     )
 
 
